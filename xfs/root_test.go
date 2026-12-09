@@ -73,6 +73,80 @@ func TestRoot_WriteFileAtomic_OverwritesExisting(t *testing.T) {
 	}
 }
 
+func TestRoot_WriteFileAtomic_PermissionContracts(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not expose POSIX permission bits")
+	}
+	dir := t.TempDir()
+	r, err := xfs.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	path := filepath.Join(dir, "state.json")
+	if err := os.WriteFile(path, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.WriteFileAtomic("state.json", []byte("private"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Fatalf("exact-mode replacement permissions = %04o, want 0600", got)
+	}
+
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.WriteFileAtomicPreserveMode("state.json", []byte("replacement"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err = os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o644 {
+		t.Fatalf("preserved replacement permissions = %04o, want 0644", got)
+	}
+}
+
+func TestRoot_WriteFileAtomicPreserveMode_RejectsUnsupportedTargets(t *testing.T) {
+	dir := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(outside, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "link.txt")); err != nil {
+		t.Skipf("symlink creation unavailable: %v", err)
+	}
+	r, err := xfs.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	if err := r.WriteFileAtomicPreserveMode("link.txt", []byte("replacement"), 0o600); err == nil {
+		t.Fatal("preserve-mode write accepted a symlink target")
+	}
+	got, err := os.ReadFile(outside)
+	if err != nil || string(got) != "secret" {
+		t.Fatalf("symlink target = %q, err=%v; want unchanged secret", got, err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "directory"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.WriteFileAtomicPreserveMode("directory", []byte("replacement"), 0o600); err == nil {
+		t.Fatal("preserve-mode write accepted a directory target")
+	}
+}
+
 func TestRoot_RejectsEscapes(t *testing.T) {
 	dir := t.TempDir()
 	r, err := xfs.OpenRoot(dir)

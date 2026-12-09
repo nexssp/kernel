@@ -123,6 +123,11 @@ func (r *Root) WriteFile(p string, data []byte, perm os.FileMode) error {
 // On POSIX an error syncing the parent directory is returned even though
 // the rename may already have taken effect.
 //
+// perm is used to create the replacement file, including when p already
+// exists, and is subject to the process umask on POSIX. Use
+// WriteFileAtomicPreserveMode when an existing regular file's permission
+// bits should be retained instead.
+//
 // p is validated by Rel and every I/O goes through os.Root, so path
 // traversal is rejected before the first syscall and symlinks cannot
 // escape.
@@ -131,13 +136,53 @@ func (r *Root) WriteFileAtomic(p string, data []byte, perm os.FileMode) error {
 	if err != nil {
 		return err
 	}
+	return r.writeFileAtomic(clean, data, perm, 0, false)
+}
 
-	tmpName, f, err := r.createUniqueTemp(clean, perm)
+// WriteFileAtomicPreserveMode writes data atomically and, on POSIX,
+// durably, preserving the permission bits of an existing regular file.
+// When p does not exist, perm is used for the new file and is subject to
+// the process umask on POSIX. Existing symlink and non-regular targets are
+// rejected. The final path is inspected before writing, so concurrent
+// writers can still race over which mode is ultimately used.
+//
+// A temporary file for an existing regular target is created with mode
+// 0600 and changed to the target's permission bits only after all data has
+// been written, before syncing and renaming it. On Windows, Go exposes
+// limited permission-bit semantics and does not provide directory fsync.
+func (r *Root) WriteFileAtomicPreserveMode(p string, data []byte, perm os.FileMode) error {
+	clean, err := Rel(p)
 	if err != nil {
 		return err
 	}
 
-	if err := writeSyncClose(f, data); err != nil {
+	tmpPerm := perm
+	var finalPerm os.FileMode
+	setFinalPerm := false
+	info, statErr := r.r.Lstat(clean)
+	if statErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return xerr.Validation("atomic write: refusing symlink destination")
+		}
+		if !info.Mode().IsRegular() {
+			return xerr.Validation("atomic write: destination is not a regular file")
+		}
+		tmpPerm = 0o600
+		finalPerm = info.Mode().Perm()
+		setFinalPerm = true
+	} else if !errors.Is(statErr, fs.ErrNotExist) {
+		return xerr.Internal("atomic write: inspect existing file", statErr)
+	}
+	return r.writeFileAtomic(clean, data, tmpPerm, finalPerm, setFinalPerm)
+}
+
+func (r *Root) writeFileAtomic(clean string, data []byte, tmpPerm, finalPerm os.FileMode, setFinalPerm bool) error {
+	tmpName, f, err := r.createUniqueTemp(clean, tmpPerm)
+	if err != nil {
+		return err
+	}
+
+	if err := writeSyncClose(f, data, finalPerm, setFinalPerm); err != nil {
 		r.cleanupTemp(tmpName)
 		return err
 	}
@@ -182,10 +227,16 @@ func (r *Root) createUniqueTemp(clean string, perm os.FileMode) (string, *os.Fil
 	return "", nil, xerr.Internal("atomic write: could not create unique temp after retries")
 }
 
-func writeSyncClose(f *os.File, data []byte) error {
+func writeSyncClose(f *os.File, data []byte, finalPerm os.FileMode, setFinalPerm bool) error {
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
 		return xerr.Internal("atomic write: write tmp", err)
+	}
+	if setFinalPerm {
+		if err := f.Chmod(finalPerm); err != nil {
+			_ = f.Close()
+			return xerr.Internal("atomic write: set final mode", err)
+		}
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
