@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
-	"sync/atomic"
 	"time"
 
 	"github.com/nexssp/kernel/xctx"
@@ -46,21 +45,14 @@ func ExecutionDuration(ctx context.Context) time.Duration {
 }
 
 type BuiltAction[Req, Res any] struct {
-	meta        *Meta
+	builtActionCore
+
 	exec        Fn[Req, Res]
 	baseExec    Fn[Req, Res]
 	middlewares []builderMiddleware[Req, Res]
-	drain       *DrainSupervisor
 
-	hooks    []Hook[Req, Res]
-	anyHooks atomic.Pointer[anyHookSet]
-
-	bindings            []Binding
-	history             *History[Req, Res]
-	historyErr          error
-	trackExecutionStart bool
-	resilienceApplied   bool
-	validationErr       error
+	hooks   []Hook[Req, Res]
+	history *History[Req, Res]
 }
 
 type anyHookSet struct {
@@ -103,35 +95,40 @@ func ApplyHooks(actions []AnyAction, hooks ...AnyHook) []AnyAction {
 }
 
 func (a *BuiltAction[Req, Res]) GetMeta() *Meta {
-	if a.meta == nil {
+	if a == nil {
 		return nil
 	}
-	cp := *a.meta
-	cp.Tags = slices.Clone(a.meta.Tags)
-	cp.RequiredRoles = slices.Clone(a.meta.RequiredRoles)
-	cp.RequiredPermissions = slices.Clone(a.meta.RequiredPermissions)
-	cp.RequiredFeatures = slices.Clone(a.meta.RequiredFeatures)
-	return &cp
-}
-
-func (a *BuiltAction[Req, Res]) GetBindings() []Binding {
-	return append([]Binding(nil), a.bindings...)
-}
-
-func (a *BuiltAction[Req, Res]) GetAnyHooks() []AnyHook {
-	return append([]AnyHook(nil), a.anyHooksSnapshot()...)
+	return cloneMeta(a.meta)
 }
 
 func (a *BuiltAction[Req, Res]) Describe() *Meta { return a.GetMeta() }
 
-func (a *BuiltAction[Req, Res]) History() *History[Req, Res] { return a.history }
-
-func (a *BuiltAction[Req, Res]) anyHooksSnapshot() []AnyHook {
-	set := a.anyHooks.Load()
-	if set == nil {
+func (a *BuiltAction[Req, Res]) GetBindings() []Binding {
+	if a == nil || len(a.bindings) == 0 {
 		return nil
 	}
-	return set.hooks
+	return slices.Clone(a.bindings)
+}
+
+func (a *BuiltAction[Req, Res]) GetAnyHooks() []AnyHook {
+	if a == nil {
+		return nil
+	}
+	return slices.Clone(a.anyHooksSnapshot())
+}
+
+func (a *BuiltAction[Req, Res]) String() string {
+	if a == nil || a.meta == nil {
+		return ""
+	}
+	return a.meta.String()
+}
+
+func (a *BuiltAction[Req, Res]) History() *History[Req, Res] {
+	if a == nil {
+		return nil
+	}
+	return a.history
 }
 
 func hasOnSuccessHook[Req, Res any](hooks []Hook[Req, Res], anyHooks []AnyHook) bool {
@@ -149,6 +146,10 @@ func hasOnSuccessHook[Req, Res any](hooks []Hook[Req, Res], anyHooks []AnyHook) 
 }
 
 func (a *BuiltAction[Req, Res]) Do(ctx context.Context, req Req) (res Res, err error) {
+	if a == nil {
+		return res, xerr.Internal("action: cannot execute nil action")
+	}
+	name := a.metaName()
 	if a.drain != nil {
 		if !a.drain.enter() {
 			return res, xerr.Shutdown("system is shutting down; request rejected")
@@ -156,7 +157,7 @@ func (a *BuiltAction[Req, Res]) Do(ctx context.Context, req Req) (res Res, err e
 		defer a.drain.exit()
 	}
 
-	if configErr := builderConfigError(a.meta.Name, a.validationErr, a.historyErr); configErr != nil {
+	if configErr := builderConfigError(name, a.validationErr, a.historyErr); configErr != nil {
 		return res, configErr
 	}
 	anyHooks := a.anyHooksSnapshot()
@@ -185,12 +186,12 @@ func (a *BuiltAction[Req, Res]) Do(ctx context.Context, req Req) (res Res, err e
 	}
 
 	if a.exec == nil {
-		return res, xerr.Internal("action " + a.meta.Name + ": no executor configured")
+		return res, xerr.Internal("action " + name + ": no executor configured")
 	}
 
 	res, err = a.exec(finalCtx, req)
 	if err != nil {
-		return res, fmt.Errorf("action %s execution failed: %w", a.meta.Name, err)
+		return res, fmt.Errorf("action %s execution failed: %w", name, err)
 	}
 	return res, nil
 }
@@ -452,40 +453,10 @@ func (a *BuiltAction[Req, Res]) ExecuteDecoded(ctx context.Context, decode Decod
 }
 
 func (a *BuiltAction[Req, Res]) AddAnyHook(h ...AnyHook) {
-	if len(h) == 0 {
+	if a == nil {
 		return
 	}
-
-	reqType := reflect.TypeFor[Req]()
-	resType := reflect.TypeFor[Res]()
-
-	applicable := make([]AnyHook, 0, len(h))
-	for _, hook := range h {
-		if hook.OnBuild != nil && !hook.OnBuild(a.meta, reqType, resType) {
-			continue
-		}
-		applicable = append(applicable, hook)
-	}
-	if len(applicable) == 0 {
-		return
-	}
-
-	// Load, extend, store. The load/store cycle tolerates concurrent
-	// AddAnyHook calls without a coarse mutex on the hot path.
-	for {
-		cur := a.anyHooks.Load()
-		var next []AnyHook
-		if cur == nil {
-			next = append([]AnyHook(nil), applicable...)
-		} else {
-			next = make([]AnyHook, 0, len(cur.hooks)+len(applicable))
-			next = append(next, cur.hooks...)
-			next = append(next, applicable...)
-		}
-		if a.anyHooks.CompareAndSwap(cur, &anyHookSet{hooks: next}) {
-			return
-		}
-	}
+	addAnyHooks(&a.anyHooks, a.meta, reflect.TypeFor[Req](), reflect.TypeFor[Res](), h...)
 }
 
 func (a *BuiltAction[Req, Res]) ReqPayload() any { var r Req; return r }

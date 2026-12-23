@@ -27,6 +27,34 @@ type ResilienceConfig struct {
 	Adaptive       *AdaptiveConfig
 }
 
+// validateResilienceConfig validates and normalizes cfg without depending on
+// the generic Builder[Req, Res] type.
+func validateResilienceConfig(cfg ResilienceConfig) (ResilienceConfig, error) {
+	if cfg.MaxRetries < 0 {
+		return cfg, xerr.Validation("resilience: max retries must not be negative")
+	}
+	if cfg.Timeout < 0 {
+		return cfg, xerr.Validation("resilience: timeout must not be negative")
+	}
+	if cfg.MaxConcurrent < 0 {
+		return cfg, xerr.Validation("resilience: max concurrent must not be negative")
+	}
+	if cfg.CircuitBreaker != nil && cfg.Adaptive != nil {
+		return cfg, xerr.Validation("resilience: standalone circuit breaker and adaptive breaker are mutually exclusive")
+	}
+	if cfg.CircuitBreaker != nil && !cfg.CircuitBreaker.valid() {
+		return cfg, xerr.Validation("resilience: circuit breaker state is uninitialized")
+	}
+	if cfg.Adaptive != nil {
+		normalized := cfg.Adaptive.Normalized()
+		if err := normalized.Validate(); err != nil {
+			return cfg, fmt.Errorf("resilience: %w", err)
+		}
+		cfg.Adaptive = &normalized
+	}
+	return cfg, nil
+}
+
 // ApplyResilience validates cfg before mutating the builder. Retry and
 // per-attempt timeout are nested inside middleware already registered on the
 // builder; a configured breaker wraps that chain, and configured concurrency
@@ -38,27 +66,9 @@ func (b *Builder[Req, Res]) ApplyResilience(cfg ResilienceConfig) error {
 	if b.resilienceApplied {
 		return xerr.Conflict("resilience: policies have already been applied to this builder")
 	}
-	if cfg.MaxRetries < 0 {
-		return xerr.Validation("resilience: max retries must not be negative")
-	}
-	if cfg.Timeout < 0 {
-		return xerr.Validation("resilience: timeout must not be negative")
-	}
-	if cfg.MaxConcurrent < 0 {
-		return xerr.Validation("resilience: max concurrent must not be negative")
-	}
-	if cfg.CircuitBreaker != nil && cfg.Adaptive != nil {
-		return xerr.Validation("resilience: standalone circuit breaker and adaptive breaker are mutually exclusive")
-	}
-	if cfg.CircuitBreaker != nil && !cfg.CircuitBreaker.valid() {
-		return xerr.Validation("resilience: circuit breaker state is uninitialized")
-	}
-	if cfg.Adaptive != nil {
-		normalized := cfg.Adaptive.Normalized()
-		if err := normalized.Validate(); err != nil {
-			return fmt.Errorf("resilience: %w", err)
-		}
-		cfg.Adaptive = &normalized
+	cfg, err := validateResilienceConfig(cfg)
+	if err != nil {
+		return err
 	}
 
 	if cfg.MaxRetries > 0 {

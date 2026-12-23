@@ -156,16 +156,40 @@ type Meta struct {
 	Coalesced        bool          `json:"coalesced,omitempty"`
 }
 
+// cloned returns a copy with independent slices for every metadata slice.
+func (m *Meta) cloned() Meta {
+	if m == nil {
+		return Meta{}
+	}
+	cp := *m
+	cp.Tags = slices.Clone(m.Tags)
+	cp.RequiredRoles = slices.Clone(m.RequiredRoles)
+	cp.RequiredPermissions = slices.Clone(m.RequiredPermissions)
+	cp.RequiredFeatures = slices.Clone(m.RequiredFeatures)
+	return cp
+}
+
 func cloneMeta(meta *Meta) *Meta {
 	if meta == nil {
 		return nil
 	}
-	cp := *meta
-	cp.Tags = slices.Clone(meta.Tags)
-	cp.RequiredRoles = slices.Clone(meta.RequiredRoles)
-	cp.RequiredPermissions = slices.Clone(meta.RequiredPermissions)
-	cp.RequiredFeatures = slices.Clone(meta.RequiredFeatures)
+	cp := meta.cloned()
 	return &cp
+}
+
+// prepareActionMeta returns the immutable metadata copy stored on a built
+// action and fills implicit idempotency defaults.
+func prepareActionMeta(meta Meta) Meta {
+	meta = meta.cloned()
+	if meta.Idempotency.Enabled {
+		if meta.Idempotency.Namespace == "" {
+			meta.Idempotency.Namespace = meta.Name
+		}
+		if meta.Idempotency.Store == nil {
+			meta.Idempotency.Store = NewMemoryIdempotencyStore(meta.Idempotency.TTL)
+		}
+	}
+	return meta
 }
 
 // ActionScope describes the contract audience for an action. It is not an
@@ -194,10 +218,6 @@ func (m *Meta) IsInternal() bool { return m != nil && m.Scope == ScopeInternal }
 // IsPublic reports whether the action is part of the public business contract.
 // The zero value is public for concise ordinary client actions.
 func (m *Meta) IsPublic() bool { return m != nil && m.Scope == ScopePublic }
-
-func (a *BuiltAction[Req, Res]) String() string {
-	return a.meta.String()
-}
 
 func (m *Meta) String() string {
 	s := m.Name

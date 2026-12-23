@@ -111,11 +111,13 @@ type IdempotencyLeaseRenewer interface {
 	RenewClaim(ctx context.Context, key, token string, leaseTTL time.Duration) error
 }
 
-// idempotentResult carries the request hash through a shared flight so
-// followers can detect a same-key/different-payload mismatch.
-type idempotentResult[Res any] struct {
+// idempotencyResult carries the request hash through a shared flight so
+// followers can detect a same-key/different-payload mismatch. The value is
+// held as any so the idempotency state machine is compiled once instead of
+// once per Req/Res GC shape.
+type idempotencyResult struct {
 	requestHash [32]byte
-	value       Res
+	value       any
 }
 
 type idempotencyFlight struct {
@@ -204,6 +206,151 @@ func (g *idempotencyFlightGroup) run(ctx context.Context, key string, flight *id
 	return value, err
 }
 
+// idempotencyCore runs the idempotency claim/replay state machine without
+// depending on Req or Res. The generic IdempotencyMiddleware adapts the typed
+// handler onto it, so the large state machine is linked once per binary.
+type idempotencyCore struct {
+	cfg           IdempotencyConfig
+	store         IdempotencyStore
+	maxFlights    int
+	flightTimeout time.Duration
+	flights       *idempotencyFlightGroup
+	reqType       reflect.Type
+	resType       reflect.Type
+}
+
+func newIdempotencyCore(store IdempotencyStore, cfg IdempotencyConfig, reqType, resType reflect.Type) *idempotencyCore {
+	if store == nil {
+		store = cfg.Store
+	}
+	if store == nil {
+		store = NewMemoryIdempotencyStore(cfg.TTL)
+	}
+	maxFlights := cfg.MaxConcurrentFlights
+	if maxFlights == 0 {
+		maxFlights = DefaultIdempotencyMaxConcurrentFlights
+	}
+	return &idempotencyCore{
+		cfg:           cfg,
+		store:         store,
+		maxFlights:    maxFlights,
+		flightTimeout: cfg.EffectiveFlightTimeout(),
+		flights:       newIdempotencyFlightGroup(maxFlights),
+		reqType:       reqType,
+		resType:       resType,
+	}
+}
+
+// execute runs the shared-flight/claim/complete state machine for an
+// idempotency key. The caller has already validated the key and checked the
+// fast-path store entry. next runs the handler on a cache miss.
+//
+//nolint:gocyclo // the branches encode the idempotency claim state machine.
+func (c *idempotencyCore) execute(ctx context.Context, key string, reqHash [32]byte, ttl time.Duration, next func(context.Context) (any, error)) (any, error) {
+	value, err := c.flights.Do(ctx, key, func(workCtx context.Context) (any, error) {
+		workCtx, cancelFlight := withSharedFlightTimeout(workCtx, c.flightTimeout)
+		if cancelFlight != nil {
+			defer cancelFlight()
+		}
+		if err := workCtx.Err(); err != nil {
+			return nil, err
+		}
+		if entry, ok := c.store.Get(workCtx, key); ok {
+			return replayIdempotencyEntry(entry, reqHash, c.resType)
+		}
+
+		if coord, ok := c.store.(IdempotencyCoordinator); ok {
+			claim, err := coord.Claim(workCtx, key, hashPayloadString(reqHash), c.cfg.EffectiveLeaseTTL())
+			if err != nil {
+				if ctxErr := workCtx.Err(); ctxErr != nil {
+					return nil, ctxErr
+				}
+				return nil, xerr.Unavailable("idempotency coordination unavailable", err)
+			}
+			switch claim.State {
+			case IdempotencyClaimCompleted:
+				return replayIdempotencyEntry(claim.Entry, reqHash, c.resType)
+			case IdempotencyClaimConflict:
+				return nil, xerr.Conflict("idempotency key already used with a different request payload")
+			case IdempotencyClaimInProgress:
+				return nil, xerr.Conflict("an identical request is currently in progress")
+			case IdempotencyClaimAcquired:
+			default:
+				return nil, xerr.Internal("idempotency: coordinator returned an unknown claim state")
+			}
+
+			var completed bool
+			defer func() {
+				if !completed {
+					if releaseErr := coord.Release(context.WithoutCancel(workCtx), key, claim.Token); releaseErr != nil {
+						slog.WarnContext(workCtx, "idempotency_claim_release_failed", "key", key, "error", releaseErr)
+					}
+				}
+			}()
+
+			stopRenewal := startLeaseRenewal(workCtx, coord, key, claim.Token, c.cfg.EffectiveLeaseTTL())
+			renewalRunning := true
+			defer func() {
+				if renewalRunning {
+					stopRenewal()
+				}
+			}()
+
+			if err := workCtx.Err(); err != nil {
+				return nil, err
+			}
+			res, execErr := next(workCtx)
+			if execErr != nil {
+				return nil, execErr
+			}
+			res = normalizeJSONNullForType(res, c.resType)
+			stopRenewal()
+			renewalRunning = false
+
+			entry, res, responseErr := idempotencyResponseEntryForType(workCtx, res, c.resType, reqHash)
+			if completeErr := coord.Complete(context.WithoutCancel(workCtx), key, claim.Token, entry, ttl); completeErr != nil {
+				return nil, xerr.Unavailable("idempotency completion unavailable", completeErr)
+			}
+			completed = true
+			if responseErr != nil {
+				return nil, responseErr
+			}
+			return idempotencyResult{requestHash: reqHash, value: res}, nil
+		}
+
+		if err := workCtx.Err(); err != nil {
+			return nil, err
+		}
+		res, execErr := next(workCtx)
+		if execErr != nil {
+			return nil, execErr
+		}
+		res = normalizeJSONNullForType(res, c.resType)
+		entry, res, responseErr := idempotencyResponseEntryForType(workCtx, res, c.resType, reqHash)
+		c.store.Set(context.WithoutCancel(workCtx), key, entry, ttl)
+		if responseErr != nil {
+			return nil, responseErr
+		}
+		return idempotencyResult{requestHash: reqHash, value: res}, nil
+	})
+	if err == nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if err != nil {
+		return nil, err
+	}
+	result, ok := value.(idempotencyResult)
+	if !ok {
+		return nil, xerr.Internal(fmt.Sprintf("idempotency result type mismatch: got %T", value))
+	}
+	if result.requestHash != reqHash {
+		return nil, xerr.Conflict("idempotency key already used with a different request payload")
+	}
+	return result.value, nil
+}
+
+func identityMiddleware[Req, Res any](next Fn[Req, Res]) Fn[Req, Res] { return next }
+
 // IdempotencyMiddleware replays successful responses only when a caller provides
 // an explicit idempotency key. Request IDs are for correlation and payload hashes
 // detect conflicts; neither is used as a key. Shared work keeps the first caller's
@@ -215,195 +362,90 @@ func (g *idempotencyFlightGroup) run(ctx context.Context, key string, flight *id
 // A direct middleware must set cfg.Namespace. Builder-created middleware uses the
 // final action name unless cfg.Namespace explicitly overrides it. Transport
 // adapters should read cfg.Header() and bind the value with xctx.WithIdempotencyKey.
-//
-//nolint:gocyclo // the branches encode the idempotency claim state machine.
 func IdempotencyMiddleware[Req, Res any](store IdempotencyStore, cfg IdempotencyConfig) Middleware[Req, Res] {
-	if store == nil {
-		store = cfg.Store
+	if !cfg.Enabled {
+		return identityMiddleware[Req, Res]
 	}
-	if store == nil {
-		store = NewMemoryIdempotencyStore(cfg.TTL)
-	}
-	maxFlights := cfg.MaxConcurrentFlights
-	if maxFlights == 0 {
-		maxFlights = DefaultIdempotencyMaxConcurrentFlights
-	}
-	flightTimeout := cfg.EffectiveFlightTimeout()
-	flights := newIdempotencyFlightGroup(maxFlights)
+
+	core := newIdempotencyCore(store, cfg, reflect.TypeFor[Req](), reflect.TypeFor[Res]())
 
 	return func(next Fn[Req, Res]) Fn[Req, Res] {
 		return func(ctx context.Context, req Req) (Res, error) {
-			if !cfg.Enabled {
-				return next(ctx, req)
-			}
+			var zero Res
 			if ctx == nil {
-				var zero Res
 				return zero, xerr.Validation("idempotency: context is required")
 			}
 			if err := ctx.Err(); err != nil {
-				var zero Res
 				return zero, err
 			}
-			if maxFlights < 0 {
-				var zero Res
-				return zero, xerr.Validation("idempotency: MaxConcurrentFlights must not be negative")
+			if core.maxFlights < 0 {
+				return zero, xerr.Validation(fmt.Sprintf(
+					"idempotency: MaxConcurrentFlights must not be negative (got %d)", core.maxFlights))
 			}
 
-			token, keyErr := extractIdempotencyKey(ctx, req, cfg)
+			token, keyErr := extractIdempotencyKey(ctx, req, core.cfg)
 			if keyErr != nil {
-				var zero Res
 				return zero, xerr.BadRequest("idempotency: could not derive request key", keyErr)
 			}
 			if token == "" {
 				return next(ctx, req)
 			}
 			if err := validateIdempotencyKey(token); err != nil {
-				var zero Res
 				return zero, xerr.BadRequest("idempotency: invalid request key", err)
 			}
-			if cfg.Namespace == "" {
-				var zero Res
+			if core.cfg.Namespace == "" {
 				return zero, xerr.Validation("idempotency: a stable action namespace is required")
 			}
 
-			reqHash, hashErr := hashRequestPayload(req)
+			reqHash, hashErr := hashRequestPayloadForType(req, core.reqType)
 			if hashErr != nil {
-				var zero Res
 				return zero, xerr.BadRequest("idempotency: request payload cannot be hashed", hashErr)
 			}
 			scopeHash := xctx.IdempotencyScopeHashFrom(ctx)
-			key := scopedIdempotencyKey(cfg.Namespace, scopeHash, token)
+			key := scopedIdempotencyKey(core.cfg.Namespace, scopeHash, token)
 
-			ttl := cfg.TTL
+			ttl := core.cfg.TTL
 			if ttl <= 0 {
 				ttl = DefaultIdempotencyTTL
 			}
 
-			if entry, ok := store.Get(ctx, key); ok {
-				cached, err := replayIdempotencyEntry[Res](entry, reqHash)
-				if err != nil {
-					var zero Res
-					return zero, err
-				}
-				return cached.value, nil
+			if entry, ok := core.store.Get(ctx, key); ok {
+				return replayTypedIdempotencyEntry[Res](entry, reqHash)
 			}
 
-			value, err := flights.Do(ctx, key, func(workCtx context.Context) (any, error) {
-				workCtx, cancelFlight := withSharedFlightTimeout(workCtx, flightTimeout)
-				if cancelFlight != nil {
-					defer cancelFlight()
-				}
-				if err := workCtx.Err(); err != nil {
-					return nil, err
-				}
-				if entry, ok := store.Get(workCtx, key); ok {
-					return replayIdempotencyEntry[Res](entry, reqHash)
-				}
-
-				if coord, ok := store.(IdempotencyCoordinator); ok {
-					claim, err := coord.Claim(workCtx, key, hashPayloadString(reqHash), cfg.EffectiveLeaseTTL())
-					if err != nil {
-						if ctxErr := workCtx.Err(); ctxErr != nil {
-							return nil, ctxErr
-						}
-						return nil, xerr.Unavailable("idempotency coordination unavailable", err)
-					}
-					switch claim.State {
-					case IdempotencyClaimCompleted:
-						return replayIdempotencyEntry[Res](claim.Entry, reqHash)
-					case IdempotencyClaimConflict:
-						return nil, xerr.Conflict("idempotency key already used with a different request payload")
-					case IdempotencyClaimInProgress:
-						return nil, xerr.Conflict("an identical request is currently in progress")
-					case IdempotencyClaimAcquired:
-					default:
-						return nil, xerr.Internal("idempotency: coordinator returned an unknown claim state")
-					}
-
-					var completed bool
-					defer func() {
-						if !completed {
-							if releaseErr := coord.Release(context.WithoutCancel(workCtx), key, claim.Token); releaseErr != nil {
-								slog.WarnContext(workCtx, "idempotency_claim_release_failed", "key", key, "error", releaseErr)
-							}
-						}
-					}()
-
-					stopRenewal := startLeaseRenewal(workCtx, coord, key, claim.Token, cfg.EffectiveLeaseTTL())
-					renewalRunning := true
-					defer func() {
-						if renewalRunning {
-							stopRenewal()
-						}
-					}()
-
-					if err := workCtx.Err(); err != nil {
-						return nil, err
-					}
-					res, execErr := next(workCtx, req)
-					if execErr != nil {
-						return nil, execErr
-					}
-					res = normalizeJSONNullResult(res)
-					stopRenewal()
-					renewalRunning = false
-
-					entry, res, responseErr := idempotencyResponseEntry(workCtx, res, reqHash)
-					if completeErr := coord.Complete(context.WithoutCancel(workCtx), key, claim.Token, entry, ttl); completeErr != nil {
-						return nil, xerr.Unavailable("idempotency completion unavailable", completeErr)
-					}
-					completed = true
-					if responseErr != nil {
-						return nil, responseErr
-					}
-					return idempotentResult[Res]{requestHash: reqHash, value: res}, nil
-				}
-
-				if err := workCtx.Err(); err != nil {
-					return nil, err
-				}
+			value, err := core.execute(ctx, key, reqHash, ttl, func(workCtx context.Context) (any, error) {
 				res, execErr := next(workCtx, req)
 				if execErr != nil {
 					return nil, execErr
 				}
-				res = normalizeJSONNullResult(res)
-				entry, res, responseErr := idempotencyResponseEntry(workCtx, res, reqHash)
-				store.Set(context.WithoutCancel(workCtx), key, entry, ttl)
-				if responseErr != nil {
-					return nil, responseErr
-				}
-				return idempotentResult[Res]{requestHash: reqHash, value: res}, nil
+				return res, nil
 			})
-			if err == nil && ctx.Err() != nil {
-				var zero Res
-				return zero, ctx.Err()
-			}
 			if err != nil {
-				var zero Res
 				return zero, err
 			}
-			result, ok := value.(idempotentResult[Res])
+			if value == nil {
+				return zero, nil
+			}
+			res, ok := value.(Res)
 			if !ok {
-				var zero Res
 				return zero, xerr.Internal(fmt.Sprintf("idempotency result type mismatch: got %T", value))
 			}
-			if result.requestHash != reqHash {
-				var zero Res
-				return zero, xerr.Conflict("idempotency key already used with a different request payload")
-			}
-			return result.value, nil
+			return res, nil
 		}
 	}
 }
 
-// idempotencyResponseEntry always returns an entry so a successful handler
-// execution is never forgotten merely because its response cannot be encoded.
-// The invalid JSON marker makes subsequent requests fail closed rather than
-// repeating the handler's side effects.
-func idempotencyResponseEntry[Res any](ctx context.Context, res Res, requestHash [32]byte) (IdempotencyEntry, Res, error) {
+// idempotencyResponseEntryForType always returns an entry so a successful
+// handler execution is never forgotten merely because its response cannot be
+// encoded. The invalid JSON marker makes subsequent requests fail closed
+// rather than repeating the handler's side effects.
+func idempotencyResponseEntryForType(ctx context.Context, res any, resType reflect.Type, requestHash [32]byte) (IdempotencyEntry, any, error) {
 	body, err := json.Marshal(res)
 	if err == nil {
-		res, err = normalizeJSONReplayResult(res, body)
+		res, err = normalizeJSONReplayForType(res, resType, body)
+		if errors.Is(err, errJSONNullResult) {
+			res, err = nil, nil
+		}
 	}
 	if err != nil {
 		slog.WarnContext(ctx, "idempotency_response_marshal_failed")
@@ -471,18 +513,42 @@ func scopedIdempotencyKey(namespace string, scopeHash [32]byte, token string) st
 	return string(encoded[:])
 }
 
-func replayIdempotencyEntry[Res any](entry IdempotencyEntry, requestHash [32]byte) (idempotentResult[Res], error) {
+func validateIdempotencyEntry(entry IdempotencyEntry, requestHash [32]byte) error {
 	if requestHashMissing(entry) {
-		return idempotentResult[Res]{}, xerr.Internal("idempotency: stored response is missing a valid request hash")
+		return xerr.Internal("idempotency: stored response is missing a valid request hash")
 	}
 	if requestHashConflict(entry, requestHash) {
-		return idempotentResult[Res]{}, xerr.Conflict("idempotency key already used with a different request payload")
+		return xerr.Conflict("idempotency key already used with a different request payload")
+	}
+	return nil
+}
+
+// replayTypedIdempotencyEntry decodes a cached response into the concrete
+// response type without boxing on the cache-hit fast path.
+func replayTypedIdempotencyEntry[Res any](entry IdempotencyEntry, requestHash [32]byte) (Res, error) {
+	var zero Res
+	if err := validateIdempotencyEntry(entry, requestHash); err != nil {
+		return zero, err
 	}
 	var cached Res
 	if err := json.Unmarshal(entry.Body, &cached); err != nil {
-		return idempotentResult[Res]{}, xerr.Internal("idempotency: stored response for key is corrupted")
+		return zero, xerr.Internal("idempotency: stored response for key is corrupted", err)
 	}
-	return idempotentResult[Res]{requestHash: requestHash, value: cached}, nil
+	return cached, nil
+}
+
+func replayIdempotencyEntry(entry IdempotencyEntry, requestHash [32]byte, resultType reflect.Type) (idempotencyResult, error) {
+	if err := validateIdempotencyEntry(entry, requestHash); err != nil {
+		return idempotencyResult{}, err
+	}
+	if resultType == nil {
+		return idempotencyResult{}, xerr.Internal("idempotency: result type is required for replay")
+	}
+	target := reflect.New(resultType)
+	if err := json.Unmarshal(entry.Body, target.Interface()); err != nil {
+		return idempotencyResult{}, xerr.Internal("idempotency: stored response for key is corrupted", err)
+	}
+	return idempotencyResult{requestHash: requestHash, value: target.Elem().Interface()}, nil
 }
 
 func hashPayloadString(sum [32]byte) string {
@@ -585,16 +651,20 @@ func hashPayloadBytes(v any) ([32]byte, error) {
 // hashRequestPayload adds stable dynamic type identity only when Req is an
 // interface, preserving the legacy digest for concrete request types.
 func hashRequestPayload[Req any](request Req) ([32]byte, error) {
+	return hashRequestPayloadForType(request, reflect.TypeFor[Req]())
+}
+
+func hashRequestPayloadForType(request any, reqType reflect.Type) ([32]byte, error) {
 	payloadHash, err := hashPayloadBytes(request)
 	if err != nil {
 		return [32]byte{}, err
 	}
-	if reflect.TypeFor[Req]().Kind() != reflect.Interface {
+	if reqType == nil || reqType.Kind() != reflect.Interface {
 		return payloadHash, nil
 	}
 
 	material := []byte("kernel-idempotency-interface-request-v1")
-	value := any(request)
+	value := request
 	if value == nil {
 		material = append(material, 0)
 	} else {

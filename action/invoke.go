@@ -11,11 +11,12 @@ import (
 	"fmt"
 	"math"
 	"reflect"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"unsafe"
+
+	"github.com/nexssp/kernel/xerr"
 )
 
 // InvokeAny executes an action with an in-memory input payload.
@@ -41,6 +42,9 @@ func InvokeAny(ctx context.Context, act, req any) (any, error) {
 }
 
 func (a *BuiltAction[Req, Res]) DoAny(ctx context.Context, req any) (any, error) {
+	if a == nil {
+		return nil, xerr.Internal("action: cannot execute nil action")
+	}
 	// Keep typed requests on the direct execution path.
 	if typed, ok := req.(Req); ok {
 		return a.Do(ctx, typed)
@@ -82,11 +86,7 @@ func Dynamic(act AnyAction) *Builder[any, any] {
 	})
 
 	if desc := act.Describe(); desc != nil {
-		b.meta = *desc
-		b.meta.Tags = slices.Clone(desc.Tags)
-		b.meta.RequiredRoles = slices.Clone(desc.RequiredRoles)
-		b.meta.RequiredPermissions = slices.Clone(desc.RequiredPermissions)
-		b.meta.RequiredFeatures = slices.Clone(desc.RequiredFeatures)
+		b.meta = desc.cloned()
 	}
 
 	// Preserve bindings (transport metadata).

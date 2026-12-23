@@ -45,7 +45,7 @@ func (b *BuiltAction[Req, Res]) ToBuilder() *Builder[Req, Res] {
 
 	var metaCopy Meta
 	if b.meta != nil {
-		metaCopy = *b.GetMeta()
+		metaCopy = b.meta.cloned()
 	}
 
 	return &Builder[Req, Res]{
@@ -53,9 +53,9 @@ func (b *BuiltAction[Req, Res]) ToBuilder() *Builder[Req, Res] {
 		exec:                b.baseExec,
 		middlewares:         slices.Clone(b.middlewares),
 		drain:               b.drain,
-		bindings:            append([]Binding(nil), b.bindings...),
 		hooks:               append([]Hook[Req, Res](nil), b.hooks...),
 		anyHooks:            append([]AnyHook(nil), b.anyHooksSnapshot()...),
+		bindings:            append([]Binding(nil), b.bindings...),
 		history:             b.history,
 		historyErr:          b.historyErr,
 		trackExecutionStart: b.trackExecutionStart,
@@ -98,6 +98,7 @@ func (b *Builder[Req, Res]) Description(d string) *Builder[Req, Res] {
 	return b
 }
 
+// Describe returns an independent copy of the builder metadata.
 func (b *Builder[Req, Res]) Describe() *Meta {
 	if b == nil {
 		return nil
@@ -240,6 +241,9 @@ func (b *Builder[Req, Res]) ConcurrencyLimit(limit int32) *Builder[Req, Res] {
 // ValidateConfig reports deferred configuration errors without executing the
 // action or any request validators added with Validate.
 func (b *Builder[Req, Res]) ValidateConfig() error {
+	if b == nil {
+		return xerr.Validation("action: builder is nil")
+	}
 	return builderConfigError(b.meta.Name, b.validationErr, b.historyErr)
 }
 
@@ -254,44 +258,27 @@ func builderConfigError(name string, validationErr, historyErr error) error {
 }
 
 func (b *Builder[Req, Res]) Build() *BuiltAction[Req, Res] {
-	metaCopy := b.meta
-	metaCopy.Tags = slices.Clone(b.meta.Tags)
-	metaCopy.RequiredRoles = slices.Clone(b.meta.RequiredRoles)
-	metaCopy.RequiredPermissions = slices.Clone(b.meta.RequiredPermissions)
-	metaCopy.RequiredFeatures = slices.Clone(b.meta.RequiredFeatures)
-	if metaCopy.Idempotency.Enabled {
-		if metaCopy.Idempotency.Namespace == "" {
-			metaCopy.Idempotency.Namespace = metaCopy.Name
-		}
-		if metaCopy.Idempotency.Store == nil {
-			metaCopy.Idempotency.Store = NewMemoryIdempotencyStore(metaCopy.Idempotency.TTL)
-		}
-	}
+	metaCopy := prepareActionMeta(b.meta)
 
 	act := &BuiltAction[Req, Res]{
 		meta:                &metaCopy,
-		baseExec:            b.exec,
-		middlewares:         slices.Clone(b.middlewares),
 		drain:               b.drain,
 		bindings:            append([]Binding(nil), b.bindings...),
-		history:             b.history,
 		historyErr:          b.historyErr,
 		trackExecutionStart: b.trackExecutionStart,
 		resilienceApplied:   b.resilienceApplied,
 		validationErr:       b.validationErr,
+		baseExec:            b.exec,
+		middlewares:         slices.Clone(b.middlewares),
+		history:             b.history,
 	}
 
 	reqType := reflect.TypeFor[Req]()
 	resType := reflect.TypeFor[Res]()
 
-	anyHooks := make([]AnyHook, 0, len(b.anyHooks))
-	for _, hook := range b.anyHooks {
-		if hook.OnBuild != nil && !hook.OnBuild(&metaCopy, reqType, resType) {
-			continue
-		}
-		anyHooks = append(anyHooks, hook)
+	if anyHooks := filterAnyHooks(&metaCopy, reqType, resType, b.anyHooks); len(anyHooks) > 0 {
+		act.anyHooks.Store(&anyHookSet{hooks: anyHooks})
 	}
-	act.anyHooks.Store(&anyHookSet{hooks: anyHooks})
 
 	hooks := make([]Hook[Req, Res], 0, len(b.hooks))
 	for _, hook := range b.hooks {

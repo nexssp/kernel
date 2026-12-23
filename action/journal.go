@@ -3,6 +3,7 @@ package action
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"time"
@@ -195,7 +196,51 @@ func runDurableStep[Req, Res any](
 }
 
 func normalizeJSONNullResult[Res any](result Res) Res {
-	if reflect.TypeFor[Res]().Kind() != reflect.Interface {
+	resultType := reflect.TypeFor[Res]()
+	if resultType.Kind() != reflect.Interface {
+		return result
+	}
+	normalized := normalizeJSONNullForType(result, resultType)
+	if normalized == nil {
+		var zero Res
+		return zero
+	}
+	if typed, ok := normalized.(Res); ok {
+		return typed
+	}
+	var zero Res
+	return zero
+}
+
+func normalizeJSONReplayResult[Res any](result Res, payload []byte) (Res, error) {
+	resultType := reflect.TypeFor[Res]()
+	if resultType.Kind() != reflect.Interface || resultType.NumMethod() != 0 {
+		return result, nil
+	}
+	normalized, err := normalizeJSONReplayForType(result, resultType, payload)
+	if errors.Is(err, errJSONNullResult) {
+		var zero Res
+		return zero, nil
+	}
+	if err != nil {
+		var zero Res
+		return zero, err
+	}
+	if normalized == nil {
+		var zero Res
+		return zero, nil
+	}
+	if typed, ok := normalized.(Res); ok {
+		return typed, nil
+	}
+	var zero Res
+	return zero, fmt.Errorf("JSON result with dynamic type %T is not assignable to Res", normalized)
+}
+
+// normalizeJSONNullForType turns a typed nil inside an interface result into a
+// plain nil before JSON encoding. Non-interface results are returned unchanged.
+func normalizeJSONNullForType(result any, resultType reflect.Type) any {
+	if resultType == nil || resultType.Kind() != reflect.Interface {
 		return result
 	}
 	value := reflect.ValueOf(result)
@@ -206,8 +251,7 @@ func normalizeJSONNullResult[Res any](result Res) Res {
 	switch value.Kind() {
 	case reflect.Map, reflect.Pointer, reflect.Slice:
 		if value.IsNil() {
-			var zero Res
-			return zero
+			return nil
 		}
 	default:
 		return result
@@ -215,25 +259,28 @@ func normalizeJSONNullResult[Res any](result Res) Res {
 	return result
 }
 
-func normalizeJSONReplayResult[Res any](result Res, payload []byte) (Res, error) {
-	resultType := reflect.TypeFor[Res]()
-	if resultType.Kind() != reflect.Interface || resultType.NumMethod() != 0 {
+// errJSONNullResult signals that a JSON payload decoded to null, which callers
+// turn into the zero result value.
+var errJSONNullResult = errors.New("JSON result is null")
+
+// normalizeJSONReplayForType decodes payload into an empty-interface result and
+// verifies it is assignable to resultType. Non-empty interfaces and concrete
+// types keep their typed result unchanged.
+func normalizeJSONReplayForType(result any, resultType reflect.Type, payload []byte) (any, error) {
+	if resultType == nil || resultType.Kind() != reflect.Interface || resultType.NumMethod() != 0 {
 		return result, nil
 	}
 	var normalized any
 	if err := json.Unmarshal(payload, &normalized); err != nil {
-		var zero Res
-		return zero, err
+		return nil, err
 	}
 	if normalized == nil {
-		var zero Res
-		return zero, nil
+		return nil, errJSONNullResult
 	}
-	if result, ok := normalized.(Res); ok {
-		return result, nil
+	if reflect.TypeOf(normalized).AssignableTo(resultType) {
+		return normalized, nil
 	}
-	var zero Res
-	return zero, fmt.Errorf("JSON result with dynamic type %T is not assignable to Res", normalized)
+	return nil, fmt.Errorf("JSON result with dynamic type %T is not assignable to Res", normalized)
 }
 
 // Durable wires the memoization middleware into a builder.
