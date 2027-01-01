@@ -25,6 +25,7 @@ func CloneForAsync(ctx context.Context) context.Context {
 
 	s.traceMu.Lock()
 	traceEvents := append([]string(nil), s.TraceEvents...)
+	traceAppended := s.traceAppended
 	s.traceMu.Unlock()
 
 	gen := globalGeneration.Add(1)
@@ -40,6 +41,7 @@ func CloneForAsync(ctx context.Context) context.Context {
 		Role:           s.Role,
 		ClientIP:       s.ClientIP,
 		TraceEvents:    traceEvents,
+		traceAppended:  traceAppended,
 	}
 	clone.generation.Store(gen)
 

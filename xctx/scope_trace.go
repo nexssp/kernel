@@ -29,6 +29,7 @@ func AddTrace(ctx context.Context, event string) {
 			s.TraceEvents = s.TraceEvents[:MaxTraceEvents-1]
 		}
 		s.TraceEvents = append(s.TraceEvents, event)
+		s.traceAppended++
 	}
 	s.traceMu.Unlock()
 }

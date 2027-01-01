@@ -39,7 +39,13 @@ type RequestScope struct {
 	Features       []string
 	TraceEvents    []string
 
-	traceMu sync.Mutex
+	// traceAppended counts successful AddTrace appends since this scope
+	// was bound. Unlike len(TraceEvents) it keeps growing once the ring
+	// saturates, so a consumer merging a cloned execution's trace back
+	// onto its caller can compute the new-event offset even when both
+	// traces are full. Guarded by traceMu.
+	traceAppended uint64
+	traceMu       sync.Mutex
 }
 
 // Reset clears every field, retaining slice capacity up to the trace
@@ -61,6 +67,7 @@ func (s *RequestScope) Reset() {
 	s.Permissions = nil
 	s.Features = nil
 	s.traceMu.Lock()
+	s.traceAppended = 0
 	clear(s.TraceEvents[:cap(s.TraceEvents)])
 	if cap(s.TraceEvents) > MaxTraceEvents {
 		s.TraceEvents = nil
@@ -81,6 +88,7 @@ func NewScope(parent context.Context) (context.Context, *RequestScope, func()) {
 	s, ok := scopePool.Get().(*RequestScope)
 	if !ok || s == nil {
 		s = &RequestScope{}
+		s.traceAppended = uint64(len(s.TraceEvents))
 	} else {
 		s.Reset()
 	}
@@ -136,6 +144,12 @@ func WithScope(ctx context.Context, s *RequestScope) context.Context {
 		candidate := globalGeneration.Add(1)
 		if s.generation.CompareAndSwap(0, candidate) {
 			gen = candidate
+			// Fresh binding: the append counter starts at the events
+			// already present so TraceAppendCountFrom stays consistent
+			// with len(TraceEvents) for pre-populated scopes.
+			s.traceMu.Lock()
+			s.traceAppended = uint64(len(s.TraceEvents))
+			s.traceMu.Unlock()
 		} else {
 			gen = s.generation.Load()
 		}
@@ -159,6 +173,7 @@ func ensureScope(ctx context.Context) (context.Context, *RequestScope) {
 	s = &RequestScope{}
 	gen := globalGeneration.Add(1)
 	s.generation.Store(gen)
+	s.traceAppended = uint64(len(s.TraceEvents))
 	ctx = context.WithValue(ctx, scopeKeyT{}, s)
 	ctx = context.WithValue(ctx, scopeGenKeyT{}, gen)
 	return ctx, s
