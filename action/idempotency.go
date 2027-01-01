@@ -885,6 +885,16 @@ type MemoryIdempotencyStore struct {
 	nextSeq     uint64
 }
 
+// Compile-time proof that the default store satisfies the full
+// coordination contract used by the idempotency middleware. If a future
+// signature change breaks conformance, this fails the build instead of
+// silently downgrading to the non-coordinated store path at runtime.
+var (
+	_ IdempotencyStore        = (*MemoryIdempotencyStore)(nil)
+	_ IdempotencyCoordinator  = (*MemoryIdempotencyStore)(nil)
+	_ IdempotencyLeaseRenewer = (*MemoryIdempotencyStore)(nil)
+)
+
 func NewMemoryIdempotencyStore(defTTL time.Duration) *MemoryIdempotencyStore {
 	if defTTL <= 0 {
 		defTTL = DefaultIdempotencyTTL

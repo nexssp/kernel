@@ -6,6 +6,7 @@ package action
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -91,6 +92,35 @@ func (b *Builder[Req, Res]) RecordHistoryChecked(capacity int) (*Builder[Req, Re
 func (b *Builder[Req, Res]) RecordHistoryWithOptions(options ringbuf.BufferOptions) (*Builder[Req, Res], error) {
 	builder, _, err := b.WithHistoryWithOptions(options)
 	return builder, err
+}
+
+// WithHistorySink attaches a custom history sink (durable store, metrics
+// exporter, fan-out, ...) instead of the in-memory ring buffer. Every call
+// is recorded after execution; sink errors are logged, never returned, so
+// observability cannot break the action. BuiltAction.History() stays nil
+// for sink-based recording — keep a reference to the sink to read records
+// back. A nil sink is a configuration error surfaced by Build().Do, like
+// history allocation failures.
+//
+// Builder methods compose by layering middleware: calling WithHistory(n)
+// and then WithHistorySink(sink) records to BOTH destinations (the earlier
+// ring-buffer middleware stays in the chain); History() then returns nil
+// because the sink path owns the historyErr/history fields. To record to
+// exactly one destination, call only one of them.
+func (b *Builder[Req, Res]) WithHistorySink(sink HistorySink[Req, Res]) *Builder[Req, Res] {
+	if sink == nil {
+		b.history = nil
+		b.historyErr = errors.New("history sink is nil")
+		return b
+	}
+	b.history = nil
+	b.historyErr = nil
+	return b.Use(HistorySinkMiddleware(sink))
+}
+
+// RecordHistorySink is the fluent alias of WithHistorySink.
+func (b *Builder[Req, Res]) RecordHistorySink(sink HistorySink[Req, Res]) *Builder[Req, Res] {
+	return b.WithHistorySink(sink)
 }
 
 // LogCalls injects a structured log entry for every call using the provided logger.

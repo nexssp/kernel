@@ -27,6 +27,8 @@ type MemoryFencedMutex struct {
 	fence atomic.Int64
 }
 
+var _ FencedMutex = (*MemoryFencedMutex)(nil)
+
 func NewMemoryFencedMutex() *MemoryFencedMutex {
 	return &MemoryFencedMutex{locks: make(map[string]memoryLease)}
 }
