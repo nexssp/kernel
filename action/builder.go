@@ -152,9 +152,7 @@ func (b *Builder[Req, Res]) Idempotent() *Builder[Req, Res] {
 
 func (b *Builder[Req, Res]) IdempotentWithConfig(cfg IdempotencyConfig) *Builder[Req, Res] {
 	cfg.Enabled = true
-	if cfg.Store == nil {
-		cfg.Store = NewMemoryIdempotencyStore(cfg.TTL)
-	}
+	cfg.Store = ensureIdempotencyStore(cfg.Store, cfg.TTL)
 	b.meta.Idempotency = cfg
 	return b
 }

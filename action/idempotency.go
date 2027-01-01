@@ -224,7 +224,7 @@ func newIdempotencyCore(store IdempotencyStore, cfg IdempotencyConfig, reqType, 
 		store = cfg.Store
 	}
 	if store == nil {
-		store = NewMemoryIdempotencyStore(cfg.TTL)
+		store = ensureIdempotencyStore(store, cfg.TTL)
 	}
 	maxFlights := cfg.MaxConcurrentFlights
 	if maxFlights == 0 {
@@ -239,6 +239,13 @@ func newIdempotencyCore(store IdempotencyStore, cfg IdempotencyConfig, reqType, 
 		reqType:       reqType,
 		resType:       resType,
 	}
+}
+
+func ensureIdempotencyStore(store IdempotencyStore, ttl time.Duration) IdempotencyStore {
+	if store != nil {
+		return store
+	}
+	return NewMemoryIdempotencyStore(ttl)
 }
 
 // execute runs the shared-flight/claim/complete state machine for an

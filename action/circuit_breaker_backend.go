@@ -30,6 +30,20 @@ type CircuitBreakerOutcome struct {
 	Canceled bool
 }
 
+// CircuitBreakerCompletion reports the resulting breaker state after one
+// completed call.
+//
+// Opened means this call transitioned the breaker into the open state,
+// including a failing half-open probe. Closed means the breaker is closed
+// after this call, including any successful closed-state call as well as a
+// successful half-open probe; it does not mean a transition necessarily
+// occurred. Failures is the resulting consecutive failure count.
+type CircuitBreakerCompletion struct {
+	Opened   bool
+	Closed   bool
+	Failures int
+}
+
 // CircuitBreakerBackendConfig selects one named breaker from a pluggable
 // backend for action.ResilienceConfig.
 type CircuitBreakerBackendConfig struct {
@@ -58,6 +72,17 @@ type CircuitBreakerBackend interface {
 }
 
 var _ CircuitBreakerBackend = (*CircuitBreakerRegistry)(nil)
+
+// CircuitBreakerReportingBackend is an optional extension for adaptive
+// middleware that needs the resulting breaker state to update its local
+// timeout heuristic. Callers sharing a key must use the same breaker config:
+// CircuitBreakerRegistry returns a Conflict for a config mismatch.
+type CircuitBreakerReportingBackend interface {
+	CircuitBreakerBackend
+	CompleteWithResult(ctx context.Context, key string, permit CircuitBreakerPermit, outcome CircuitBreakerOutcome) (CircuitBreakerCompletion, error)
+}
+
+var _ CircuitBreakerReportingBackend = (*CircuitBreakerRegistry)(nil)
 
 // CircuitBreakerWithBackend wraps next with a breaker backed by an explicit
 // CircuitBreakerBackend. It is the context-aware, pluggable counterpart of the
@@ -156,23 +181,31 @@ func (r *CircuitBreakerRegistry) Acquire(ctx context.Context, key string, config
 // Complete implements the in-memory CircuitBreakerBackend contract for a
 // registry. Context cancellation is recorded in outcome.Canceled by the
 // middleware; completion itself does not perform I/O.
-func (r *CircuitBreakerRegistry) Complete(_ context.Context, key string, permit CircuitBreakerPermit, outcome CircuitBreakerOutcome) error {
+func (r *CircuitBreakerRegistry) Complete(ctx context.Context, key string, permit CircuitBreakerPermit, outcome CircuitBreakerOutcome) error {
+	_, err := r.CompleteWithResult(ctx, key, permit, outcome)
+	return err
+}
+
+// CompleteWithResult implements the reporting extension for a registry.
+// Context cancellation is carried in outcome.Canceled by the middleware;
+// completion itself does not perform I/O.
+func (r *CircuitBreakerRegistry) CompleteWithResult(_ context.Context, key string, permit CircuitBreakerPermit, outcome CircuitBreakerOutcome) (CircuitBreakerCompletion, error) {
 	if r == nil {
-		return xerr.Validation("circuit breaker: registry is nil")
+		return CircuitBreakerCompletion{}, xerr.Validation("circuit breaker: registry is nil")
 	}
 	statePermit, ok := permit.(breakerPermit)
 	if !ok {
-		return xerr.Validation("circuit breaker: permit was not issued by this backend")
+		return CircuitBreakerCompletion{}, xerr.Validation("circuit breaker: permit was not issued by this backend")
 	}
 	r.mu.Lock()
 	state := r.states[key]
 	r.mu.Unlock()
 	if state == nil {
-		return xerr.Validation(fmt.Sprintf("circuit breaker %q: state is not registered", key))
+		return CircuitBreakerCompletion{}, xerr.Validation(fmt.Sprintf("circuit breaker %q: state is not registered", key))
 	}
 	if statePermit.state != state {
-		return xerr.Validation("circuit breaker: permit was not issued for this key and backend")
+		return CircuitBreakerCompletion{}, xerr.Validation("circuit breaker: permit was not issued for this key and backend")
 	}
-	state.complete(statePermit, outcome.Err, outcome.Canceled)
-	return nil
+	result := state.complete(statePermit, outcome.Err, outcome.Canceled)
+	return CircuitBreakerCompletion{Opened: result.opened, Closed: result.closed, Failures: result.failures}, nil
 }

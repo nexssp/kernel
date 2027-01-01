@@ -177,12 +177,26 @@ func (b *Builder[Req, Res]) RetryAll(
 // based entirely on the xerr.Kind of the returned error.
 // It delegates to the universal RetryIf middleware to ensure 100% hook/telemetry fidelity.
 func SmartResilience[Req, Res any](name string) DispatcherMiddleware[Req, Res] {
-	cb := Adaptive[Req, Res](name, AdaptiveConfig{
+	return smartResilienceWithBreaker[Req, Res](Adaptive[Req, Res](name, AdaptiveConfig{
 		FailureThreshold: 5,
 		ResetTimeout:     10 * time.Second,
 		InitialTimeout:   3 * time.Second,
-	})
+	}))
+}
 
+// SmartResilienceWithBackend combines adaptive timeout/retry behavior with a
+// shared breaker backend. The adaptive timeout wraps the complete retry
+// sequence, matching SmartResilience. Parameter order mirrors
+// AdaptiveWithBackend: backend, key.
+func SmartResilienceWithBackend[Req, Res any](backend CircuitBreakerReportingBackend, key string) DispatcherMiddleware[Req, Res] {
+	return smartResilienceWithBreaker[Req, Res](AdaptiveWithBackend[Req, Res](backend, key, AdaptiveConfig{
+		FailureThreshold: 5,
+		ResetTimeout:     10 * time.Second,
+		InitialTimeout:   3 * time.Second,
+	}))
+}
+
+func smartResilienceWithBreaker[Req, Res any](cb Middleware[Req, Res]) DispatcherMiddleware[Req, Res] {
 	backoff := ExponentialJitter(100*time.Millisecond, 2*time.Second)
 
 	// Smart predicate: retry anything that is NOT a permanent 4xx error
@@ -203,4 +217,12 @@ func SmartResilience[Req, Res any](name string) DispatcherMiddleware[Req, Res] {
 
 func (b *Builder[Req, Res]) InferredResilient() *Builder[Req, Res] {
 	return b.UseWithDispatcher(SmartResilience[Req, Res](b.meta.Name))
+}
+
+// InferredResilientWithBackend is the shared-backend counterpart of
+// InferredResilient. Like InferredResilient, it captures the builder's action
+// name when called; set .Name before calling this method if the breaker key
+// should not be the current registration-time name.
+func (b *Builder[Req, Res]) InferredResilientWithBackend(backend CircuitBreakerReportingBackend) *Builder[Req, Res] {
+	return b.UseWithDispatcher(SmartResilienceWithBackend[Req, Res](backend, b.meta.Name))
 }

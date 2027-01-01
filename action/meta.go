@@ -185,9 +185,7 @@ func prepareActionMeta(meta Meta) Meta {
 		if meta.Idempotency.Namespace == "" {
 			meta.Idempotency.Namespace = meta.Name
 		}
-		if meta.Idempotency.Store == nil {
-			meta.Idempotency.Store = NewMemoryIdempotencyStore(meta.Idempotency.TTL)
-		}
+		meta.Idempotency.Store = ensureIdempotencyStore(meta.Idempotency.Store, meta.Idempotency.TTL)
 	}
 	return meta
 }
