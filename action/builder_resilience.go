@@ -6,6 +6,7 @@ package action
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/nexssp/kernel/xerr"
@@ -18,13 +19,14 @@ func (c *AdaptiveConfig) SetDefaults() {
 }
 
 type ResilienceConfig struct {
-	MaxRetries     int
-	Backoff        func(attempt int) time.Duration
-	Predicate      RetryPredicate
-	Timeout        time.Duration
-	MaxConcurrent  int32
-	CircuitBreaker *CircuitBreakerState
-	Adaptive       *AdaptiveConfig
+	MaxRetries            int
+	Backoff               func(attempt int) time.Duration
+	Predicate             RetryPredicate
+	Timeout               time.Duration
+	MaxConcurrent         int32
+	CircuitBreaker        *CircuitBreakerState
+	CircuitBreakerBackend *CircuitBreakerBackendConfig
+	Adaptive              *AdaptiveConfig
 }
 
 // validateResilienceConfig validates and normalizes cfg without depending on
@@ -39,11 +41,33 @@ func validateResilienceConfig(cfg ResilienceConfig) (ResilienceConfig, error) {
 	if cfg.MaxConcurrent < 0 {
 		return cfg, xerr.Validation("resilience: max concurrent must not be negative")
 	}
+	if cfg.CircuitBreaker != nil && cfg.CircuitBreakerBackend != nil {
+		return cfg, xerr.Validation("resilience: circuit breaker state and backend are mutually exclusive")
+	}
 	if cfg.CircuitBreaker != nil && cfg.Adaptive != nil {
 		return cfg, xerr.Validation("resilience: standalone circuit breaker and adaptive breaker are mutually exclusive")
 	}
+	if cfg.CircuitBreakerBackend != nil && cfg.Adaptive != nil {
+		return cfg, xerr.Validation("resilience: circuit breaker backend and adaptive breaker are mutually exclusive")
+	}
 	if cfg.CircuitBreaker != nil && !cfg.CircuitBreaker.valid() {
 		return cfg, xerr.Validation("resilience: circuit breaker state is uninitialized")
+	}
+	if cfg.CircuitBreakerBackend != nil {
+		backend := cfg.CircuitBreakerBackend
+		if backend.Backend == nil {
+			return cfg, xerr.Validation("resilience: circuit breaker backend is nil")
+		}
+		if backend.Key == "" || backend.Key != strings.TrimSpace(backend.Key) {
+			return cfg, xerr.Validation("resilience: circuit breaker backend key must be non-empty and have no surrounding whitespace")
+		}
+		normalized := backend.Config.Normalized()
+		if err := normalized.Validate(); err != nil {
+			return cfg, err
+		}
+		copy := *backend
+		copy.Config = normalized
+		cfg.CircuitBreakerBackend = &copy
 	}
 	if cfg.Adaptive != nil {
 		normalized := cfg.Adaptive.Normalized()
@@ -90,6 +114,10 @@ func (b *Builder[Req, Res]) ApplyResilience(cfg ResilienceConfig) error {
 
 	if cfg.CircuitBreaker != nil {
 		b.UseFirst(CircuitBreaker[Req, Res](cfg.CircuitBreaker))
+	}
+	if cfg.CircuitBreakerBackend != nil {
+		backend := cfg.CircuitBreakerBackend
+		b.UseFirst(CircuitBreakerWithBackend[Req, Res](backend.Backend, backend.Key, backend.Config))
 	}
 	if cfg.Adaptive != nil {
 		b.UseFirst(Adaptive[Req, Res](b.meta.Name, *cfg.Adaptive))
