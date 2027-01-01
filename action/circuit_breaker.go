@@ -128,6 +128,7 @@ func (r *CircuitBreakerRegistry) GetOrCreate(key string, cfg CircuitBreakerConfi
 type breakerPermit struct {
 	probeID uint64
 	probe   bool
+	state   *CircuitBreakerState
 }
 
 type breakerResult struct {
@@ -145,14 +146,14 @@ func (s *CircuitBreakerState) allow() (breakerPermit, bool) {
 	defer s.mu.Unlock()
 	switch s.state {
 	case stateClosed:
-		return breakerPermit{}, true
+		return breakerPermit{state: s}, true
 	case stateOpen:
 		if time.Since(s.openedAt) < s.cfg.ResetTimeout {
 			return breakerPermit{}, false
 		}
 		s.state = stateHalfOpen
 		s.probeID++
-		return breakerPermit{probeID: s.probeID, probe: true}, true
+		return breakerPermit{probeID: s.probeID, probe: true, state: s}, true
 	case stateHalfOpen:
 		return breakerPermit{}, false
 	default:

@@ -6,8 +6,9 @@ package action
 
 import (
 	"context"
-	"errors"
 	"fmt"
+	"log/slog"
+	"reflect"
 	"strings"
 
 	"github.com/nexssp/kernel/xerr"
@@ -22,7 +23,8 @@ type CircuitBreakerPermit any
 // Err is the handler error, or a failure synthesized for a panic or runtime
 // exit. Canceled reports that the caller canceled the call context; backends
 // should release a half-open probe without treating cancellation as a normal
-// provider failure.
+// provider failure. As with CircuitBreakerState, xerr.IsPermanent(Err) means
+// do not increment the failure count; in half-open state it closes the breaker.
 type CircuitBreakerOutcome struct {
 	Err      error
 	Canceled bool
@@ -39,10 +41,17 @@ type CircuitBreakerBackendConfig struct {
 // CircuitBreakerBackend stores breaker state for one or more logical keys.
 //
 // Acquire returns allowed=false when the breaker is open. Returning err means
-// the backend itself failed, not that the breaker rejected the call. Complete
-// is called exactly once for every permitted call. It receives the call's
-// original context; distributed backends must detach it when they need a
-// bounded state update after cancellation.
+// the backend itself failed, not that the breaker rejected the call; the
+// middleware fails closed and skips the handler. Implementations that wish to
+// fail open return (nil, true, nil). Complete is called exactly once for every
+// permitted call. It receives the call's original context; distributed
+// backends must detach it when they need a bounded state update after
+// cancellation and must expire abandoned half-open probe leases (for example
+// with a TTL) so a crashed process cannot wedge a breaker open indefinitely.
+//
+// Complete errors do not replace a handler error. After a successful handler,
+// a Complete error is surfaced as a non-transient Internal error because the
+// side effect may already have happened; callers must not blindly retry it.
 type CircuitBreakerBackend interface {
 	Acquire(ctx context.Context, key string, config CircuitBreakerConfig) (permit CircuitBreakerPermit, allowed bool, err error)
 	Complete(ctx context.Context, key string, permit CircuitBreakerPermit, outcome CircuitBreakerOutcome) error
@@ -57,7 +66,7 @@ func CircuitBreakerWithBackend[Req, Res any](backend CircuitBreakerBackend, key 
 	config = config.Normalized()
 	var invalid error
 	switch {
-	case backend == nil:
+	case isNilCircuitBreakerBackend(backend):
 		invalid = xerr.Validation("circuit breaker: backend is nil")
 	case key == "" || key != strings.TrimSpace(key):
 		invalid = xerr.Validation("circuit breaker: backend key must be non-empty and have no surrounding whitespace")
@@ -90,10 +99,15 @@ func CircuitBreakerWithBackend[Req, Res any](backend CircuitBreakerBackend, key 
 						failure = xerr.PanicRecovery(recovered)
 					}
 					completeErr := backend.Complete(ctx, key, permit, CircuitBreakerOutcome{
-						Err: failure, Canceled: callerContextCanceled(ctx),
+						Err: failure, Canceled: recovered == nil && callerContextCanceled(ctx),
 					})
-					if completeErr != nil && recovered == nil {
-						err = xerr.Unavailable("circuit breaker state update failed", errors.Join(err, completeErr))
+					if completeErr != nil {
+						if recovered != nil || err != nil {
+							slog.ErrorContext(ctx, "circuit_breaker_complete_failed",
+								"key", key, "error", completeErr)
+						} else {
+							err = xerr.Internal("circuit breaker state update failed after handler failure", completeErr)
+						}
 					}
 				}
 				if recovered != nil {
@@ -105,13 +119,24 @@ func CircuitBreakerWithBackend[Req, Res any](backend CircuitBreakerBackend, key 
 			outcome := CircuitBreakerOutcome{Err: err, Canceled: err != nil && callerContextCanceled(ctx)}
 			if completeErr := backend.Complete(ctx, key, permit, outcome); completeErr != nil {
 				if err == nil {
-					return res, xerr.Unavailable("circuit breaker state update failed", completeErr)
+					return res, xerr.Internal("circuit breaker state update failed after handler success; the handler may already have performed side effects", completeErr)
 				}
-				return res, xerr.Unavailable("circuit breaker state update failed", errors.Join(err, completeErr))
+				slog.ErrorContext(ctx, "circuit_breaker_complete_failed",
+					"key", key, "handler_error", err, "error", completeErr)
 			}
 			return res, err
 		}
 	}
+}
+
+func isNilCircuitBreakerBackend(backend CircuitBreakerBackend) bool {
+	if backend == nil {
+		return true
+	}
+	value := reflect.ValueOf(backend)
+	kind := value.Kind()
+	return (kind == reflect.Chan || kind == reflect.Func || kind == reflect.Interface ||
+		kind == reflect.Map || kind == reflect.Pointer || kind == reflect.Slice) && value.IsNil()
 }
 
 // Acquire implements the in-memory CircuitBreakerBackend contract for a
@@ -144,6 +169,9 @@ func (r *CircuitBreakerRegistry) Complete(_ context.Context, key string, permit 
 	r.mu.Unlock()
 	if state == nil {
 		return xerr.Validation(fmt.Sprintf("circuit breaker %q: state is not registered", key))
+	}
+	if statePermit.state != state {
+		return xerr.Validation("circuit breaker: permit was not issued for this key and backend")
 	}
 	state.complete(statePermit, outcome.Err, outcome.Canceled)
 	return nil

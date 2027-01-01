@@ -55,7 +55,7 @@ func validateResilienceConfig(cfg ResilienceConfig) (ResilienceConfig, error) {
 	}
 	if cfg.CircuitBreakerBackend != nil {
 		backend := cfg.CircuitBreakerBackend
-		if backend.Backend == nil {
+		if isNilCircuitBreakerBackend(backend.Backend) {
 			return cfg, xerr.Validation("resilience: circuit breaker backend is nil")
 		}
 		if backend.Key == "" || backend.Key != strings.TrimSpace(backend.Key) {
@@ -65,9 +65,9 @@ func validateResilienceConfig(cfg ResilienceConfig) (ResilienceConfig, error) {
 		if err := normalized.Validate(); err != nil {
 			return cfg, err
 		}
-		copy := *backend
-		copy.Config = normalized
-		cfg.CircuitBreakerBackend = &copy
+		backendCopy := *backend
+		backendCopy.Config = normalized
+		cfg.CircuitBreakerBackend = &backendCopy
 	}
 	if cfg.Adaptive != nil {
 		normalized := cfg.Adaptive.Normalized()

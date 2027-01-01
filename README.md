@@ -140,6 +140,9 @@ Timeout scope follows middleware order: fluent `.Timeout(d).Retry(...)` wraps th
 - `InferredResilient` / `SmartResilience` combines an adaptive circuit breaker with exponential-jitter retry; its predicate skips errors classified as permanent by `xerr.IsPermanent`.
 - `Adaptive` applies a circuit breaker with dynamic timeout scaling and half-open state recovery.
 - Standalone and adaptive breakers count caller deadline expirations as failures; explicit caller cancellation is excluded. A handler that ignores its context can keep a half-open probe occupied until it returns.
+- `CircuitBreakerWithBackend` and `CircuitBreakerBackend` allow host-supplied distributed breaker state; `CircuitBreakerRegistry` implements the same contract in-process. `ResilienceConfig.CircuitBreakerBackend` selects a named backend breaker through `ApplyResilience`.
+- Backend `Acquire` errors fail closed before the handler runs. For every permitted call, `Complete` is called exactly once with the handler error and cancellation state; `xerr.IsPermanent` errors do not increment failures. Custom backends must detach canceled contexts for state updates and expire abandoned half-open probe leases.
+- If `Complete` fails after a successful handler, the action returns a non-transient `Internal` error because the side effect may already have happened; do not blindly retry it. If the handler already failed, its original error and classification are preserved and the backend update error is logged.
 
 Retries can execute a handler more than once. `Race` may start multiple candidates and cancels losers, but cancellation is cooperative and cannot undo side effects already performed; use retries and hedged calls for idempotent work or protect duplicate side effects.
 
