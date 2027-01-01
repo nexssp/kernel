@@ -157,6 +157,7 @@ Retries can execute a handler more than once. `Race` may start multiple candidat
 - `Coalesce(coalescer, keyFn)` shares in-flight results across actions. A canceled waiter may exit without terminating the background execution for other callers.
 - `ConcurrencyLimit(limit)` enforces an in-process ceiling using atomic counters. Excess calls return `ErrConcurrencyLimit`.
 - `RateLimit`, `RateLimitWithKey`, and `RateLimitDistributed` provide token-bucket admission control.
+- `RateLimit` and `RateLimitWithKey` are process-local: each configured action has its own limiter, so limits do not hold across replicas. Use `RateLimitDistributed` with a shared `RateLimiter` backend when the limit must be global. A nil distributed limiter is a configuration error, never a silent no-op.
 - `AdaptiveLoadShedding` evaluates system statistics (CPU percentage and goroutine count) against priority tiers (`PriorityCritical`, `PriorityNormal`, `PriorityLow`), dropping non-essential traffic when thresholds are exceeded.
 
 ### Execution Primitives

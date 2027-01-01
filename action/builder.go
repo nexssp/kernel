@@ -146,15 +146,45 @@ func (b *Builder[Req, Res]) Route(bs ...Binding) *Builder[Req, Res] {
 
 // ── Idempotency ───────────────────────────────────────────────────────────────
 
+// Idempotent enables idempotent replay with a process-local in-memory
+// store created for this builder. Separately configured actions do not
+// share entries, and nothing survives a restart. For shared or durable
+// storage across actions/replicas, pass an explicit store via
+// IdempotentWithConfig or IdempotentWithStore.
 func (b *Builder[Req, Res]) Idempotent() *Builder[Req, Res] {
 	return b.IdempotentWithConfig(IdempotencyConfig{Enabled: true})
 }
 
+// IdempotentWithConfig enables idempotent replay with the given
+// configuration. When cfg.Store is nil, a process-local in-memory store is
+// created for this builder (see Idempotent); supply cfg.Store for shared
+// or durable coordination.
 func (b *Builder[Req, Res]) IdempotentWithConfig(cfg IdempotencyConfig) *Builder[Req, Res] {
 	cfg.Enabled = true
 	cfg.Store = ensureIdempotencyStore(cfg.Store, cfg.TTL)
 	b.meta.Idempotency = cfg
 	return b
+}
+
+// IdempotentWithStore enables idempotent replay backed by an explicit
+// shared store (for example a durable IdempotencyCoordinator
+// implementation). A nil store is a configuration error surfaced by
+// Build().Do and ValidateConfig, matching other builder misconfiguration.
+// It is shorthand for the default IdempotencyConfig with Store set: calling
+// it replaces any configuration previously set via IdempotentWithConfig
+// (TTL, Namespace, KeyHeader, RequestKeyFunc, LeaseTTL, ... reset to
+// defaults). Use IdempotentWithConfig to combine an explicit store with
+// other fields. The nil check is an interface-nil check: a typed-nil store
+// passes validation and will panic on first use (recovered as Internal by
+// BuiltAction.Do), so pass a plain nil or a valid store.
+func (b *Builder[Req, Res]) IdempotentWithStore(store IdempotencyStore) *Builder[Req, Res] {
+	if store == nil {
+		if b.validationErr == nil {
+			b.validationErr = xerr.Validation("idempotency store must not be nil")
+		}
+		return b
+	}
+	return b.IdempotentWithConfig(IdempotencyConfig{Enabled: true, Store: store})
 }
 
 func (b *Builder[Req, Res]) SuccessStatus(code int) *Builder[Req, Res] {

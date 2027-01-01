@@ -17,10 +17,17 @@ const (
 	maxEvictPerCall            = 16
 )
 
+// RateLimiter decides admission for one key. Implementations must be safe
+// for concurrent use. Returning an error fails the call closed (Internal,
+// or the caller's context error); returning false yields
+// TooManyRequests.
 type RateLimiter interface {
 	Allow(ctx context.Context, key string) (bool, error)
 }
 
+// RateLimit applies a process-local token bucket shared by all calls to
+// this action. It does not coordinate across replicas; for shared limits
+// use RateLimitDistributed with a backend limiter.
 func (b *Builder[Req, Res]) RateLimit(requestsPerSecond float64, burst int) *Builder[Req, Res] {
 	if burst < 1 {
 		burst = 1
@@ -43,12 +50,31 @@ func (b *Builder[Req, Res]) RateLimit(requestsPerSecond float64, burst int) *Bui
 	})
 }
 
+// RateLimitWithKey applies a process-local per-key token bucket. The key
+// comes from keyFn (nil means a single shared bucket). For shared limits
+// across replicas use RateLimitDistributed.
 func (b *Builder[Req, Res]) RateLimitWithKey(rps float64, burst int, keyFn func(context.Context) string) *Builder[Req, Res] {
 	b.meta.RateLimit = fmt.Sprintf("%.1frps (keyed)", rps)
 	return b.rateLimitWithLimiter(newMemoryRateLimiter(rps, burst), keyFn)
 }
 
+// RateLimitDistributed applies a caller-supplied limiter, typically backed
+// by shared infrastructure so the limit holds across replicas. A nil
+// limiter is a configuration error surfaced by Build().Do and
+// ValidateConfig — it never silently disables limiting. A nil keyFn uses
+// a single shared key. (Behavior change: a nil limiter previously disabled
+// limiting silently; callers using nil as a feature toggle must now omit
+// RateLimitDistributed instead.) The nil check is an interface-nil check:
+// a typed-nil limiter passes validation and will panic on first call
+// (recovered as Internal by BuiltAction.Do), so pass a plain nil or a
+// valid limiter.
 func (b *Builder[Req, Res]) RateLimitDistributed(limiter RateLimiter, keyFn func(context.Context) string) *Builder[Req, Res] {
+	if limiter == nil {
+		if b.validationErr == nil {
+			b.validationErr = xerr.Validation("rate limiter must not be nil")
+		}
+		return b
+	}
 	b.meta.RateLimit = "distributed"
 	return b.rateLimitWithLimiter(limiter, keyFn)
 }
@@ -59,9 +85,6 @@ func (b *Builder[Req, Res]) rateLimitWithLimiter(limiter RateLimiter, keyFn func
 			if ctx != nil && ctx.Err() != nil {
 				var zero Res
 				return zero, ctx.Err()
-			}
-			if limiter == nil {
-				return next(ctx, req)
 			}
 			key := ""
 			if keyFn != nil {
