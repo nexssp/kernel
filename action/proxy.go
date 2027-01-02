@@ -125,3 +125,21 @@ func (p *Proxy) CloneWithHooks(hooks ...AnyHook) AnyAction {
 	}
 	return NewProxy(clonedAction)
 }
+
+// DrainSupervisor forwards the active action's supervisor so composition
+// helpers such as Dynamic preserve the drain gate through this proxy.
+//
+// Note: Dynamic snapshots the supervisor at wrap time, exactly like it
+// snapshots metadata and bindings. Swapping the proxy target afterwards
+// does not update an already-built Dynamic wrapper's gate; rebuild the
+// wrapper (or gate the proxy's own actions) if the target's supervisor
+// changes. The wrapped action's own gate still applies per call.
+func (p *Proxy) DrainSupervisor() *DrainSupervisor {
+	if p == nil {
+		return nil
+	}
+	if carrier, ok := p.Current().(drainCarrier); ok {
+		return carrier.DrainSupervisor()
+	}
+	return nil
+}

@@ -43,6 +43,34 @@ type IdempotencyConfig struct {
 	LeaseTTL             time.Duration
 	FlightTimeout        time.Duration
 	Store                IdempotencyStore `json:"-"`
+	// TokenScoper, when non-nil, scopes the extracted idempotency
+	// token before storage and flight keys are derived, so entry
+	// paths that never rewrite the caller's context token (direct
+	// Do/DoAny calls, transports) still isolate flights per store
+	// or tenant. The scoped value must itself pass key validation;
+	// scoping the empty token is never consulted.
+	TokenScoper IdempotencyTokenScoper `json:"-"`
+}
+
+// IdempotencyTokenScoper derives the effective idempotency token for
+// one execution from the caller's extracted token and the execution
+// context. Implementations must return a token that passes the same
+// 1–255 printable-ASCII validation as the input; the middleware
+// validates the scoped result and rejects the call when it does not.
+type IdempotencyTokenScoper interface {
+	ScopeIdempotencyToken(ctx context.Context, token string) string
+}
+
+// IdempotencyTokenScoperFunc adapts a plain function to
+// IdempotencyTokenScoper.
+type IdempotencyTokenScoperFunc func(ctx context.Context, token string) string
+
+// ScopeIdempotencyToken implements IdempotencyTokenScoper.
+func (f IdempotencyTokenScoperFunc) ScopeIdempotencyToken(ctx context.Context, token string) string {
+	if f == nil {
+		return token
+	}
+	return f(ctx, token)
 }
 
 func (c IdempotencyConfig) Header() string {
@@ -399,6 +427,12 @@ func IdempotencyMiddleware[Req, Res any](store IdempotencyStore, cfg Idempotency
 			}
 			if err := validateIdempotencyKey(token); err != nil {
 				return zero, xerr.BadRequest("idempotency: invalid request key", err)
+			}
+			if scoper := core.cfg.TokenScoper; scoper != nil {
+				token = scoper.ScopeIdempotencyToken(ctx, token)
+				if err := validateIdempotencyKey(token); err != nil {
+					return zero, xerr.BadRequest("idempotency: scoped token is invalid", err)
+				}
 			}
 			if core.cfg.Namespace == "" {
 				return zero, xerr.Validation("idempotency: a stable action namespace is required")

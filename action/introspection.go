@@ -100,6 +100,19 @@ func (a *introspectionAction) CloneWithHooks(hooks ...AnyHook) AnyAction {
 	return WithComposition(a.AnyAction.CloneWithHooks(hooks...), a.composition)
 }
 
+// DrainSupervisor forwards the wrapped action's supervisor so composition
+// helpers such as Dynamic preserve the drain gate through this wrapper.
+// Safe on a nil receiver, like the other drain carriers.
+func (a *introspectionAction) DrainSupervisor() *DrainSupervisor {
+	if a == nil {
+		return nil
+	}
+	if carrier, ok := a.AnyAction.(drainCarrier); ok {
+		return carrier.DrainSupervisor()
+	}
+	return nil
+}
+
 // IntrospectionGraph is a versioned, value-safe representation of one built
 // program. IDs are stable within the snapshot; repeated action references share
 // IDs, and cycles are represented by edges rather than recursively expanded.

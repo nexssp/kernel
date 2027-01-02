@@ -76,6 +76,13 @@ var DefaultTextFields = []string{"content", "text", "output", "result", "message
 
 // Dynamic lifts any AnyAction into a *Builder[any, any].
 // It preserves all metadata, bindings, and hooks from the wrapped action.
+// A drain supervisor attached to the wrapped action is preserved as well:
+// the wrapper gate rejects new executions once draining begins. On one
+// call the outermost gate admits and marks the context, so the wrapped
+// action's own gate for the same supervisor passes through instead of
+// entering again (see WithDrainSupervisor): each execution counts once
+// in flight, and a Drain starting while outer middleware is still
+// running cannot abort the already-admitted call at the inner gate.
 func Dynamic(act AnyAction) *Builder[any, any] {
 	if act == nil {
 		panic("action.Dynamic: action cannot be nil")
@@ -97,6 +104,15 @@ func Dynamic(act AnyAction) *Builder[any, any] {
 	// per call. Callers who want to *add* hooks around the wrapper should
 	// use .AnyHook(...) on the returned builder.
 	b.bindings = append(b.bindings, act.GetBindings()...)
+
+	// Preserve the wrapped action's drain gate. Unlike hooks, the drain
+	// gate is a lifecycle concern: dropping it would silently re-admit
+	// executions while the host is shutting down.
+	if carrier, ok := act.(drainCarrier); ok {
+		if sup := carrier.DrainSupervisor(); sup != nil {
+			b.drain = sup
+		}
+	}
 
 	return b
 }

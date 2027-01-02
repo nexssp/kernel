@@ -151,10 +151,18 @@ func (a *BuiltAction[Req, Res]) Do(ctx context.Context, req Req) (res Res, err e
 	}
 	name := a.metaName()
 	if a.drain != nil {
-		if !a.drain.enter() {
-			return res, xerr.Shutdown("system is shutting down; request rejected")
+		// Nested gates for the same supervisor (e.g. a Dynamic wrapper
+		// around an action carrying the same drain) pass through: the
+		// outermost gate already admitted this execution and holds it
+		// in flight, so entering again would double-count and could
+		// reject an admitted call if draining began in between.
+		if !a.drain.admitted(ctx) {
+			if !a.drain.enter() {
+				return res, xerr.Shutdown("system is shutting down; request rejected")
+			}
+			defer a.drain.exit()
+			ctx = withDrainAdmission(ctx, a.drain)
 		}
-		defer a.drain.exit()
 	}
 
 	if configErr := builderConfigError(name, a.validationErr, a.historyErr); configErr != nil {
